@@ -14,6 +14,7 @@
 #include <cstring>
 #include <random>
 #include <fstream>
+#include <filesystem>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -678,9 +679,10 @@ static constexpr int NN_CASTLE_PLANES = 4;
 static constexpr int NN_DICE_PLANES = 18;
 static constexpr int LEGACY_NN_DICE_PLANES = 6;
 
-static constexpr int NN_SQ_PLANES = NN_PIECE_PLANES + NN_EP1_PLANES + NN_EP2_PLANES + NN_CASTLE_PLANES + NN_DICE_PLANES; // 37
+static constexpr int NN_HMIRROR_PLANE = NN_PIECE_PLANES + NN_EP1_PLANES + NN_EP2_PLANES + NN_CASTLE_PLANES + NN_DICE_PLANES;
+static constexpr int NN_SQ_PLANES = NN_HMIRROR_PLANE + 1;
 static constexpr int LEGACY_NN_SQ_PLANES = NN_PIECE_PLANES + NN_EP1_PLANES + NN_EP2_PLANES + NN_CASTLE_PLANES + LEGACY_NN_DICE_PLANES; // 25
-static constexpr int NN_INPUT_SIZE = NN_SQ_PLANES * 64; // 2368
+static constexpr int NN_INPUT_SIZE = NN_SQ_PLANES * 64;
 
 using NNInput = array<float, NN_INPUT_SIZE>;
 
@@ -813,6 +815,7 @@ static AI_FORCEINLINE void positionToNNInput(const Position& pos, NNInput& out) 
             }
         }
     }
+    if (cg.hmirror) copyPlane(out, NN_HMIRROR_PLANE, NN_PLANE1.data());
 }
 
 
@@ -2242,7 +2245,7 @@ static AI_FORCEINLINE bool fileExists(const std::string& path) {
     return (bool)f;
 }
 
-static void readFileAll(const std::string& path, std::vector<char>& out) {
+static void readFileAll(const std::filesystem::path& path, std::vector<char>& out) {
     out.clear();
     std::ifstream is(path, std::ios::binary | std::ios::ate);
     if (!is) return;
@@ -2253,7 +2256,7 @@ static void readFileAll(const std::string& path, std::vector<char>& out) {
     is.read(out.data(), n);
 }
 
-static bool writeFileAll(const std::string& path, const void* data, size_t size) {
+static bool writeFileAll(const std::filesystem::path& path, const void* data, size_t size) {
     std::ofstream os(path, std::ios::binary);
     if (!os) return false;
     os.write((const char*)data, (std::streamsize)size);
@@ -2729,7 +2732,7 @@ static nvinfer1::ITensor* addResBlockSEBNNamed(nvinfer1::INetworkDefinition& net
     return x;
 }
 
-static bool buildAndSavePlan(const std::string& planFile) {
+static bool buildAndSavePlan(const std::filesystem::path& planFile) {
     using namespace nvinfer1;
 
     std::unique_ptr<IBuilder> builder(createInferBuilder(g_trtLogger));
@@ -2987,7 +2990,7 @@ struct TrtRunner {
 
     cudaStream_t stream = nullptr;
 
-    void* dInput = nullptr;  // [256,25,8,8] float
+    void* dInput = nullptr;  // [TRT_MAX_BATCH, inputPlanes, 8, 8] float
     void* dPolicy = nullptr;  // [256,73,8,8] float
     void* dValue = nullptr;  // [256,1] float
     // Aux streams for TensorRT (needed for stable CUDA Graph capture when engine uses aux streams)
@@ -3000,9 +3003,10 @@ struct TrtRunner {
 
     int maxBatch = TRT_MAX_BATCH;
     int currentShapeB = -1;
+    int inputPlanes = NN_SQ_PLANES;
 
     // Pinned host buffers
-    float* hInputPinned = nullptr; // 256 * 1600
+    float* hInputPinned = nullptr; // maxBatch * NN_INPUT_SIZE
 
     // Full-policy pinned (kept for debug / compatibility)
     float* hPolicyPinned = nullptr; // 256 * 4672 (CHW)
@@ -3020,6 +3024,16 @@ struct TrtRunner {
 
     AI_FORCEINLINE size_t inBytes(int B) const {
         return (size_t)B * (size_t)NN_INPUT_SIZE * sizeof(float);
+    }
+    void copyInputToDevice(int B) {
+        if (inputPlanes == NN_SQ_PLANES) {
+            CUDA_CHECK(cudaMemcpyAsync(dInput, hInputPinned, inBytes(B), cudaMemcpyHostToDevice, stream));
+        } else {
+            // Older plans consume the prefix of each encoded position.
+            const size_t rowBytes = (size_t)inputPlanes * 64 * sizeof(float);
+            CUDA_CHECK(cudaMemcpy2DAsync(dInput, rowBytes, hInputPinned, inBytes(1),
+                rowBytes, B, cudaMemcpyHostToDevice, stream));
+        }
     }
     AI_FORCEINLINE size_t polBytes(int B) const {
         return (size_t)B * (size_t)POLICY_SIZE * sizeof(float);
@@ -3049,8 +3063,8 @@ struct TrtRunner {
         if (!ctx) return false;
         if (currentShapeB == B) return true;
 
-        if (!ctx->setInputShape("input", nvinfer1::Dims4{ B, NN_SQ_PLANES, 8, 8 })) {
-            std::cerr << "TensorRT: setInputShape(" << B << ",25,8,8) failed.\n";
+        if (!ctx->setInputShape("input", nvinfer1::Dims4{ B, inputPlanes, 8, 8 })) {
+            std::cerr << "TensorRT: setInputShape(" << B << ',' << inputPlanes << ",8,8) failed.\n";
             return false;
         }
         currentShapeB = B;
@@ -3155,8 +3169,7 @@ struct TrtRunner {
         }
 
         // H2D input
-        CUDA_CHECK(cudaMemcpyAsync(dInput, hInputPinned, inBytesFull(),
-            cudaMemcpyHostToDevice, stream));
+        copyInputToDevice(TRT_MAX_BATCH);
 
 #if AI_HAVE_CUDA_KERNELS
         // H2D gather indices
@@ -3212,7 +3225,7 @@ struct TrtRunner {
         return true;
     }
 
-    bool initFromPlan(const std::string& planFile) {
+    bool initFromPlan(const std::filesystem::path& planFile, bool allowPreMirror = false) {
         std::vector<char> blob;
         readFileAll(planFile, blob);
         if (blob.empty()) return false;
@@ -3222,6 +3235,14 @@ struct TrtRunner {
 
         engine = runtime->deserializeCudaEngine(blob.data(), blob.size());
         if (!engine) return false;
+
+        const auto shape = engine->getTensorShape("input");
+        if (shape.nbDims != 4 || shape.d[2] != 8 || shape.d[3] != 8 ||
+            (shape.d[1] != NN_SQ_PLANES && !(allowPreMirror && shape.d[1] == NN_HMIRROR_PLANE))) {
+            std::cerr << "TensorRT: unsupported input shape in " << planFile << '\n';
+            return false;
+        }
+        inputPlanes = (int)shape.d[1];
 
         // IMPORTANT: verify output binding dtypes. If they are FP16, our float buffers are invalid.
         {
@@ -3290,25 +3311,29 @@ struct TrtRunner {
         return true;
     }
 
-    bool initOrCreate(const std::string& planFile) {
-        if (fileExists(planFile)) {
-            if (initFromPlan(planFile)) return true;
-            shutdown();
-        }
+    bool loadSavedPlan(const std::filesystem::path& planFile, bool allowPreMirror = false) {
+        if (initFromPlan(planFile, allowPreMirror)) return true;
+        shutdown();
+        return false;
+    }
 
-        std::cout << "TensorRT plan file '" << planFile << "' was not found or could not be loaded — building engine...\n";
+    bool buildAndLoadPlan(const std::filesystem::path& planFile) {
+        std::cout << "Building TensorRT engine '" << planFile << "'...\n";
         if (!buildAndSavePlan(planFile)) {
             std::cerr << "Failed to build and save TensorRT plan '" << planFile << "'.\n";
             return false;
         }
         std::cout << "Built and saved '" << planFile << "'. Loading...\n";
 
-        if (!initFromPlan(planFile)) {
+        if (!loadSavedPlan(planFile)) {
             std::cerr << "Failed to load TensorRT plan after building.\n";
-            shutdown();
             return false;
         }
         return true;
+    }
+
+    bool initOrCreate(const std::filesystem::path& planFile) {
+        return loadSavedPlan(planFile) || buildAndLoadPlan(planFile);
     }
 
     void shutdown() {
@@ -3367,8 +3392,7 @@ struct TrtRunner {
             ctx->setAuxStreams(auxStreams.data(), (int32_t)auxStreams.size());
         }
 
-        CUDA_CHECK(cudaMemcpyAsync(dInput, hInputPinned, inBytes(B),
-            cudaMemcpyHostToDevice, stream));
+        copyInputToDevice(B);
 
 #if AI_HAVE_CUDA_KERNELS
         CUDA_CHECK(cudaMemcpyAsync(dGatherIdx, hGatherIdxPinned, gatherIdxBytes(B),
@@ -6544,7 +6568,7 @@ struct Net128Impl final : torch::nn::Module {
 
     Net128Impl() {
         stem = register_module("stem",
-            torch::nn::Conv2d(torch::nn::Conv2dOptions(NN_SQ_PLANES, C128, 3).padding(1).bias(false)));
+            torch::nn::Conv2d(torch::nn::Conv2dOptions(NN_HMIRROR_PLANE, C128, 3).padding(1).bias(false)));
         stemBn = register_module("stemBn",
             torch::nn::BatchNorm2d(torch::nn::BatchNorm2dOptions(C128).eps(AI_BN_EPS)));
 
@@ -7283,7 +7307,7 @@ static bool trtRefitFromTorchModel(TrtRunner& trt, Net& model) {
     return true;
 }
 
-static bool trtSavePlanToDisk(TrtRunner& trt, const std::string& planFile) {
+static bool trtSavePlanToDisk(TrtRunner& trt, const std::filesystem::path& planFile) {
     if (!trt.engine) return false;
     nvinfer1::IHostMemory* mem = trt.engine->serialize();
     if (!mem) return false;
@@ -9321,23 +9345,23 @@ static int playOneNetArenaGameOnLane(
         findChanceNode, searchMoves, mirroredDice, producedDice);
 }
 
-void arena(string net1, string net2) {
+bool arena(string net1, string net2) {
 
     TrtRunner trt1;
     TrtRunner trt2;
     std::mutex trt1Mutex;
     std::mutex trt2Mutex;
-    if (!trt1.initOrCreate(net1)) {
+    if (!trt1.loadSavedPlan(net1, /*allowPreMirror=*/true)) {
         std::cerr << "[arena-net] failed to initialize net1: " << net1 << "\n";
 
-        return;
+        return false;
     }
-    if (!trt2.initOrCreate(net2)) {
+    if (!trt2.loadSavedPlan(net2, /*allowPreMirror=*/true)) {
         std::cerr << "[arena-net] failed to initialize net2: " << net2 << "\n";
 
         trt1.shutdown();
 
-        return;
+        return false;
     }
 
     BackendBinding n1Backend{ trt1, trt1Mutex };
@@ -9446,6 +9470,7 @@ void arena(string net1, string net2) {
 
     printTuneProgress(TOTAL_GAMES, g.p1Wins, g.p2Wins);
     std::cout << "[arena-net] finished\n";
+    return true;
 }
 
 void tune(float c_init1, float fpu_reduction1,
@@ -10603,14 +10628,34 @@ static bool saveOptimizerState(const std::string& optFile, const Trainer& traine
     }
 }
 
-static bool loadOptimizerState(const std::string& optFile, Trainer& trainer) {
+// A 37-plane checkpoint predates the horizontal reflection flag.
+static void restoreReflectionChannel(torch::Tensor tensor) {
+    TORCH_CHECK(tensor.dim() == 4 && tensor.size(0) == NET_CHANNELS &&
+        tensor.size(2) == 3 && tensor.size(3) == 3, "Unexpected stem shape: ", tensor.sizes());
+    if (tensor.size(1) == NN_SQ_PLANES) return;
+    TORCH_CHECK(tensor.size(1) == NN_HMIRROR_PLANE, "Unexpected stem input channels: ", tensor.size(1));
+    torch::NoGradGuard ng;
+    tensor.set_(torch::cat({tensor, torch::zeros_like(tensor.narrow(1, 0, 1))}, 1));
+}
+
+static bool loadOptimizerState(const std::string& optFile, Trainer& trainer, const torch::Tensor& stemWeight) {
     if (!trainer.opt) return false;
     if (!fileExists(optFile)) return false;
 
     try {
         torch::serialize::InputArchive ar;
-        ar.load_from(optFile);
-        trainer.opt->load(ar);
+        ar.load_from(optFile, trainer.device);
+        auto restored = std::make_unique<torch::optim::AdamW>(trainer.opt->param_groups(),
+            static_cast<const torch::optim::AdamWOptions&>(trainer.opt->defaults()));
+        restored->load(ar);
+        auto it = restored->state().find(stemWeight.unsafeGetTensorImpl());
+        if (it != restored->state().end()) {
+            auto& state = static_cast<torch::optim::AdamWParamState&>(*it->second);
+            restoreReflectionChannel(state.exp_avg());
+            restoreReflectionChannel(state.exp_avg_sq());
+            if (state.max_exp_avg_sq().defined()) restoreReflectionChannel(state.max_exp_avg_sq());
+        }
+        trainer.opt = std::move(restored);
         return true;
     }
     catch (const std::exception& e) {
@@ -10619,17 +10664,25 @@ static bool loadOptimizerState(const std::string& optFile, Trainer& trainer) {
     }
 }
 
-static bool loadOrCreateTorchModel(const std::string& ptFile, Net& model) {
-    if (fileExists(ptFile)) {
-        try {
-            torch::load(model, ptFile);
-            return true;
-        }
-        catch (const std::exception& e) {
-            std::cerr << "torch::load failed: " << e.what() << "\n";
-            return false;
-        }
+static bool loadCheckpoint(const std::filesystem::path& file, Net& model) {
+    std::ifstream input(file, std::ios::binary);
+    if (!input) {
+        std::cerr << "Cannot open weights " << file << " for reading.\n";
+        return false;
     }
+    try {
+        torch::load(model, input);
+        restoreReflectionChannel(model->stem->weight);
+        return true;
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Failed to load weights " << file << ": " << e.what() << '\n';
+        return false;
+    }
+}
+
+static bool loadOrCreateTorchModel(const std::string& ptFile, Net& model) {
+    if (fileExists(ptFile)) return loadCheckpoint(ptFile, model);
 
     try {
         torch::save(model, ptFile);
@@ -10650,16 +10703,9 @@ static void copyNetState(Net& dst, Net& src) {
 }
 
 static bool loadOrCreateEmaModel(const std::string& emaFile, Net& emaModel, Net& model) {
-    if (fileExists(emaFile)) {
-        try {
-            torch::load(emaModel, emaFile);
-            emaModel->eval();
-            return true;
-        }
-        catch (const std::exception& e) {
-            std::cerr << "torch::load(ema) failed: " << e.what()
-                << " -> fallback to current model\n";
-        }
+    if (fileExists(emaFile) && loadCheckpoint(emaFile, emaModel)) {
+        emaModel->eval();
+        return true;
     }
 
     try {
@@ -10680,7 +10726,7 @@ static bool ensureOldRunnerReady(const std::string& planFile) {
     std::lock_guard<std::mutex> lk(g_trtOldMutex);
     if (g_trtOldReady) return true;
 
-    if (!g_trt_old.initOrCreate(planFile)) return false;
+    if (!g_trt_old.loadSavedPlan(planFile, /*allowPreMirror=*/true)) return false;
     g_trtOldReady = true;
     return true;
 }
@@ -10724,11 +10770,7 @@ static inline bool isFiniteF(float x) {
 
 
 
-static void initAllOrExit(Net& model,
-    Net& emaModel,
-    const std::string& ptFile,
-    const std::string& emaFile,
-    const std::string& planFile) {
+static void initPositionTables() {
     setlocale(LC_ALL, "Russian");
 
     initDiceTable();
@@ -10746,37 +10788,61 @@ static void initAllOrExit(Net& model,
 
     if (g_usePext) initSlidersPext();
     else          initSlidersMagics();
+}
 
-    if (!loadOrCreateTorchModel(ptFile, model)) {
-        std::cerr << "Failed to load/create " << ptFile << "\n";
+static void initTrtOrExit(Net& weights, const std::filesystem::path& planFile) {
+    std::scoped_lock lk(g_modelMutex, g_trtMutex);
+    torch::NoGradGuard ng;
+    const bool rebuild = !g_trt.loadSavedPlan(planFile);
+    auto tmp = planFile;
+    tmp += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    if (rebuild && !g_trt.buildAndLoadPlan(tmp)) {
+        std::cerr << "TensorRT: failed to initialize engine.\n";
         std::exit(1);
     }
-
-    if (!loadOrCreateEmaModel(emaFile, emaModel, model)) {
-        std::cerr << "Failed to load/create " << emaFile << "\n";
+    if (!trtRefitFromTorchModel(g_trt, weights)) {
+        std::cerr << "TensorRT: failed to apply the model weights at startup.\n";
         std::exit(1);
     }
-
-    {
-        std::lock_guard<std::mutex> lk(g_trtMutex);
-        if (!g_trt.initOrCreate(planFile)) {
-            std::cerr << "TensorRT: failed to initialize engine.\n";
-            std::exit(1);
-        }
-        g_trtReady = true;
-        g_nnBatch = TRT_MAX_BATCH;
+    if (rebuild && (!trtSavePlanToDisk(g_trt, tmp) ||
+        !MoveFileExW(tmp.c_str(), planFile.c_str(), MOVEFILE_REPLACE_EXISTING))) {
+        std::cerr << "TensorRT: failed to save refitted engine to " << planFile << '\n';
+        std::exit(1);
     }
+    g_trtReady = true;
+    g_nnBatch = TRT_MAX_BATCH;
+}
 
-    // Initial refit
-    {
-        std::scoped_lock lk(g_modelMutex, g_trtMutex);
-        torch::NoGradGuard ng;
-
-        if (!trtRefitFromTorchModel(g_trt, emaModel)) {
-            std::cerr << "TRT refit from net_ema.pt failed at startup.\n";
+static std::filesystem::path executableDirectory() {
+    std::wstring name(MAX_PATH, L'\0');
+    for (;;) {
+        DWORD length = GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
+        if (!length) throw std::runtime_error("Cannot locate Dice.exe.");
+        if (length < name.size()) {
+            name.resize(length);
+            return std::filesystem::path(name).parent_path();
         }
+        name.resize(name.size() * 2);
     }
-    //std::cerr << "[TRT] AI_HAVE_CUDA_KERNELS=" << AI_HAVE_CUDA_KERNELS << "\n";
+}
+
+static std::filesystem::path loadInferenceWeights(Net& weights) {
+    // Keep an explicitly selected working set together with its own TensorRT plan.
+    for (const auto& dir : {std::filesystem::current_path(), executableDirectory()}) {
+        bool foundCheckpoint = false;
+        for (const char* name : {"net_ema.pt", "net.pt"}) {
+            const auto file = dir / name;
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(file, ec)) continue;
+            foundCheckpoint = true;
+            if (loadCheckpoint(file, weights)) {
+                weights->eval();
+                return dir / "net.plan";
+            }
+        }
+        if (foundCheckpoint) throw std::runtime_error("Cannot load the model weights for analysis.");
+    }
+    throw std::runtime_error("Missing weights. Place net_ema.pt or net.pt next to Dice.exe or in the working directory.");
 }
 
 static void saveAll(const std::string& ptFile,
@@ -11166,7 +11232,11 @@ void Training(int targetGames) {
 
     Net model;
     Net emaModel;
-    initAllOrExit(model, emaModel, ptFile, emaFile, planFile);
+    initPositionTables();
+    if (!loadOrCreateTorchModel(ptFile, model) || !loadOrCreateEmaModel(emaFile, emaModel, model)) {
+        throw std::runtime_error("Failed to load or create the training weights.");
+    }
+    initTrtOrExit(emaModel, planFile);
 
     // Replay
     static constexpr size_t REPLAY_CAP = 1000000;
@@ -11177,7 +11247,7 @@ void Training(int targetGames) {
 
     trainer.init(model, emaModel);
 
-    if (loadOptimizerState(optFile, trainer)) {
+    if (loadOptimizerState(optFile, trainer, model->stem->weight)) {
         std::cerr << "optimizer state restored.\n";
 
         // After optimizer restore, force-set LR again according to scheduler
@@ -15621,10 +15691,6 @@ int main() {
     // long unattended run left nothing behind to explain it.
     installCrashDiagnostics();
     try {
-        const std::string ptFile = "net.pt";
-        const std::string emaFile = "net_ema.pt";
-        const std::string planFile = "net.plan";
-
         std::cout << "Enter FEN or '960' or '-' training or 's' move analise or 'a' game analise.\n";
         std::string fen;
         std::getline(std::cin, fen);
@@ -15681,9 +15747,21 @@ int main() {
             return 0;
         }
 
-        Net model;
+        if (fen == "arena") {
+            std::string n1 = "net.plan", n2 = "net_old.plan";
+            std::string cfgLine;
+            if (std::getline(std::cin, cfgLine) && !cfgLine.empty()) {
+                std::istringstream is(cfgLine);
+                is >> n1 >> n2;
+            }
+            initPositionTables();
+            return arena(n1, n2) ? 0 : 1;
+        }
+
         Net emaModel;
-        initAllOrExit(model, emaModel, ptFile, emaFile, planFile);
+        initPositionTables();
+        const auto planFile = loadInferenceWeights(emaModel);
+        initTrtOrExit(emaModel, planFile);
         if (!g_trtReady) {
             diagLogLine("[main] TensorRT engine not ready");
             std::cout << "TensorRT engine is not loaded.\n";
@@ -15693,7 +15771,7 @@ int main() {
         {
             std::lock_guard<std::mutex> lk(g_trtMutex);
             torch::NoGradGuard ng;
-            if (g_trt2.initOrCreate(planFile) && trtRefitFromTorchModel(g_trt2, emaModel)) {
+            if (g_trt2.loadSavedPlan(planFile) && trtRefitFromTorchModel(g_trt2, emaModel)) {
                 g_trt2Ready = true;
             }
             else {
@@ -15732,24 +15810,6 @@ int main() {
             MatchStatsGeneric st = runAbStrengthMatch(100000, moveMs / 1000.0, p1Cfg, p2Cfg);
             std::cout << "[ab] final W/L/D="
                 << st.p1Wins << '/' << st.p2Wins << '/' << st.draws << std::endl;
-            std::lock_guard<std::mutex> lk(g_trtMutex);
-            g_trt.shutdown();
-            g_trtReady = false;
-            if (g_trt2Ready) { g_trt2.shutdown(); g_trt2Ready = false; }
-            return 0;
-        }
-        if (fen == "arena") {
-            // Net-vs-net gate at fixed sims: reads two plan paths from the next stdin line
-            // (default: "net.plan net_old.plan").
-            std::string n1 = "net.plan", n2 = "net_old.plan";
-            {
-                std::string cfgLine;
-                if (std::getline(std::cin, cfgLine) && !cfgLine.empty()) {
-                    std::istringstream is(cfgLine);
-                    is >> n1 >> n2;
-                }
-            }
-            arena(n1, n2);
             std::lock_guard<std::mutex> lk(g_trtMutex);
             g_trt.shutdown();
             g_trtReady = false;
@@ -15833,9 +15893,19 @@ int main() {
         float mctsAvgDepth = 0.0f;
         std::vector<int> pvBeforeRoll;
         std::vector<moveState> rootMoves;
-        const size_t nodePow2 = 1ull << 26;
-        const size_t edgeCap = 1ull << 29;
-        MCTSTable T(nodePow2, edgeCap);
+        // The FEN search runs continuously and initializes its entire tree up front.
+        // Size it after loading the networks so the analysis stays in physical memory.
+        constexpr size_t edgesPerNode = 8;
+        size_t nodeCap = 1ull << 23;
+        MEMORYSTATUSEX memory{ sizeof(MEMORYSTATUSEX) };
+        if (GlobalMemoryStatusEx(&memory)) {
+            const auto budget = std::min(memory.ullAvailPhys, memory.ullAvailPageFile) / 3;
+            constexpr size_t bytesPerNode = sizeof(MCTSSlot) + edgesPerNode * sizeof(TTEdge);
+            nodeCap = 1ull << 26;
+            while (nodeCap > (1ull << 16) && nodeCap > budget / bytesPerNode)
+                nodeCap >>= 1;
+        }
+        MCTSTable T(nodeCap, nodeCap * edgesPerNode);
         mctsBatchedMT(T, pos, path, mask, INT_MAX, mctsEvalWhite, mctsAvgDepth, rootMoves, pvBeforeRoll, 2, 0, autoSearchThreads(), true);
         clearConsoleFull();
         std::cout << std::fixed << std::setprecision(2);
